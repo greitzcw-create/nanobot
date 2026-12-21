@@ -273,9 +273,11 @@ async def test_outbox_delivery_semantics_ordering_bounds_and_recovery(tmp_path, 
         if isinstance(failure, asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
                 await manager._send_scheduled(channel, msg)
+            expected = "unknown"  # a cancelled send has its own path, no requeue
         else:
             await manager._send_scheduled(channel, msg)
-        assert rows(manager._outbox)[0]["status"] == "unknown"
+            expected = "pending"  # unconfirmed transport failure is requeued
+        assert rows(manager._outbox)[0]["status"] == expected
         assert DeliveryOutbox(manager._outbox.path).ready() == []
         channel.send.assert_awaited_once()
 

@@ -124,16 +124,33 @@ class DeliveryOutbox:
                                  (now, msg.delivery_id, now)).rowcount
         return changed == 1
 
-    def finish(self, msg: OutboundMessage, status: DeliveryStatus, error: str | None = None) -> None:
+    def finish(
+        self, msg: OutboundMessage, status: DeliveryStatus, error: str | None = None,
+        *, retry_after: float | None = None,
+    ) -> None:
         now = time.time()
+        delay = RETRY_SECONDS if retry_after is None else retry_after
         with self._connect() as db:
             changed = db.execute("""UPDATE deliveries SET status=?, error=?, updated=?, next_attempt=?,
                 payload=CASE WHEN ?='pending' THEN payload ELSE NULL END
                 WHERE id=? AND status IN ('pending','sending')""",
-                                 (status, error, now, now + RETRY_SECONDS, status, msg.delivery_id)).rowcount
+                                 (status, error, now, now + delay, status, msg.delivery_id)).rowcount
             self._prune(db, now)
         if changed:
             self._log(msg, status, error)
+
+    def requeue_retry(self, msg: OutboundMessage, error: str, delay: float) -> None:
+        """Re-queue an unconfirmed send and count the attempt in the stored payload.
+
+        The counter lives in ``payload.metadata._delivery_retry`` so it survives the
+        payload round-trip and process restarts; the caller owns the retry budget.
+        """
+        with self._connect() as db:
+            db.execute("""UPDATE deliveries SET payload=json_set(payload,
+                    '$.metadata._delivery_retry',
+                    COALESCE(CAST(json_extract(payload, '$.metadata._delivery_retry') AS INTEGER), 0) + 1)
+                WHERE id=? AND status IN ('pending','sending')""", (msg.delivery_id,))
+        self.finish(msg, "pending", error, retry_after=delay)
 
     @staticmethod
     def _log(msg: OutboundMessage, status: DeliveryStatus, error: str | None = None) -> None:

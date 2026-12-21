@@ -64,6 +64,33 @@ if TYPE_CHECKING:
     from nanobot.webui.settings_apply import SettingsApplyState
 
 
+# A network-level scheduled send leaves the outcome unconfirmed. Bounded requeues
+# trade a rare duplicate for a silently lost message; API-level rejections stay
+# terminal. PTB hierarchy: BadRequest -> NetworkError, RetryAfter -> BadRequest,
+# so isinstance checks must run before the name-based MRO walk.
+try:
+    from telegram.error import BadRequest as PTBBadRequest
+    from telegram.error import RetryAfter as PTBRetryAfter
+except ImportError:  # pragma: no cover - telegram channel is optional
+    PTBBadRequest = None
+    PTBRetryAfter = None
+
+UNCERTAIN_SEND_ERROR_NAMES = frozenset({
+    "NetworkError", "TimedOut", "TimeoutError", "ConnectionError",
+    "ConnectError", "ReadError", "OSError",
+})
+UNCERTAIN_SEND_REQUEUE_DELAYS = (30, 60, 120)
+
+
+def _uncertain_send_error(error: BaseException) -> bool:
+    """True when a send outcome is unconfirmed at transport/network level."""
+    if PTBRetryAfter is not None and isinstance(error, PTBRetryAfter):
+        return True  # rate-limited: the request was never accepted
+    if PTBBadRequest is not None and isinstance(error, PTBBadRequest):
+        return False  # API received and rejected the request: definite outcome
+    return any(cls.__name__ in UNCERTAIN_SEND_ERROR_NAMES for cls in type(error).__mro__)
+
+
 def _default_webui_dist() -> Path | None:
     try:
         import nanobot.web as web_pkg  # type: ignore[import-not-found]
@@ -889,7 +916,22 @@ class ChannelManager:
             self._outbox.finish(msg, "unknown", "interrupted_send")
             raise
         except Exception as error:
-            self._outbox.finish(msg, "unknown", type(error).__name__)
+            detail = f"{type(error).__name__}: {error}"
+            attempts = 0
+            if isinstance(msg.metadata, dict):
+                with suppress(TypeError, ValueError):
+                    attempts = int(msg.metadata.get("_delivery_retry", 0) or 0)
+            if msg.delivery is not None and _uncertain_send_error(error) \
+                    and attempts < len(UNCERTAIN_SEND_REQUEUE_DELAYS):
+                # Unconfirmed transport failure: bounded requeue instead of a lost message.
+                self._outbox.requeue_retry(
+                    msg, detail,
+                    UNCERTAIN_SEND_REQUEUE_DELAYS[min(attempts, len(UNCERTAIN_SEND_REQUEUE_DELAYS) - 1)],
+                )
+            else:
+                # A timeout can follow an accepted send, including a partial multi-part
+                # send; retrying outside the uncertain-send budget could deliver twice.
+                self._outbox.finish(msg, "unknown", detail)
         else:
             self._outbox.finish(msg, "sent")
 
