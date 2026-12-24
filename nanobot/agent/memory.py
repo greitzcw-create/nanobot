@@ -54,6 +54,8 @@ from nanobot.utils.helpers import (
     atomic_write_lines,
     build_assistant_message,
     ensure_dir,
+    estimate_message_tokens,
+    estimate_prompt_tokens,
     estimate_prompt_tokens_chain,
     strip_think,
     truncate_text,
@@ -666,11 +668,16 @@ def _archive_instruction(count: int) -> dict[str, str]:
     return {"role": "user", "content": prompt}
 
 
-def _fitting_prefix(
-    rows: list[dict[str, Any]], runtime: LLMRuntime, tools: list[dict[str, Any]], budget: int, scale: float = 1.0,
-) -> int | None:
-    if budget <= 0:
-        return None
+# Boundaries near the tail that are verified with the exact estimator before the linear
+# skip scan kicks in (the usual "one message over budget" case is settled here).
+_FITTING_PREFIX_QUICK_CHECKS = 4
+# Per-row token counts are an estimate of the joined payload; only skip a boundary when
+# it exceeds the budget by this factor, so a valid split is never hidden.
+_FITTING_PREFIX_SKIP_TOLERANCE = 1.02
+
+
+def _candidate_ends(rows: list[dict[str, Any]]) -> list[int] | None:
+    """Return the legal split points of `rows` (index of the first retained row)."""
     ends: list[int] = []
     pending: set[str] = set()
     for i, row in enumerate(rows[:-1]):
@@ -687,18 +694,69 @@ def _fitting_prefix(
             pending.discard(row.get("tool_call_id", ""))
         if not pending and rows[i + 1].get("role") in ("user", "assistant"):
             ends.append(i + 1)
+    return ends
 
-    next_end = len(rows)
-    for end in reversed(ends):
-        group = ContextGovernor.merge_adjacent_users(rows[end:next_end])
-        tokens, _ = estimate_prompt_tokens_chain(runtime.provider, runtime.model, group, tools)
-        if math.ceil(tokens * scale) > budget:
-            return None
-        next_end = end
+
+def _fitting_prefix(
+    rows: list[dict[str, Any]], runtime: LLMRuntime, tools: list[dict[str, Any]], budget: int, scale: float = 1.0,
+) -> int | None:
+    """Pick the longest legal split whose archive request fits the input budget.
+
+    Only the summarized prefix has to fit. Compaction repeats the round and carries the
+    summary forward, so an oversized tail is handled by a later round instead of
+    rejecting the split outright (HKUDS/nanobot#7578).
+
+    The scan reuses cheap per-row token counts to skip hopeless boundaries instead of
+    re-tokenizing the remaining transcript at every rejection; the accepted split is
+    always confirmed with the exact estimator.
+    """
+    if budget <= 0:
+        return None
+    ends = _candidate_ends(rows)
+    if not ends:
+        return None
+    limit = budget / scale if scale > 0 else float(budget)
+
+    # One tokenization pass over the transcript: cumulative counts drive the skip scan and
+    # the largest single row tells us whether compaction can succeed at all. A message that
+    # does not fit the budget on its own can be neither summarized nor retained, so no
+    # round would ever produce a fitting request - stop before paying for a summary.
+    cumulative = [0]
+    largest = 0
+    for row in rows:
+        count = estimate_message_tokens(row)
+        largest = max(largest, count)
+        cumulative.append(cumulative[-1] + count)
+    if largest > limit:
+        return None
+
+    def fits(end: int) -> bool:
         prefix = ContextGovernor.merge_adjacent_users(rows[:end])
         instruction = _archive_instruction(sum(m["role"] != "system" for m in prefix))
-        tokens, _ = estimate_prompt_tokens_chain(runtime.provider, runtime.model, [*prefix, instruction], tools)
-        if math.ceil(tokens * scale) <= budget:
+        tokens, _ = estimate_prompt_tokens_chain(
+            runtime.provider, runtime.model, [*prefix, instruction], tools,
+        )
+        return math.ceil(tokens * scale) <= budget
+
+    # Common case: the request is only a little over budget, so the largest legal split
+    # (or one a few boundaries back) already fits.
+    quick = min(len(ends), _FITTING_PREFIX_QUICK_CHECKS)
+    for end in reversed(ends[len(ends) - quick:]):
+        if fits(end):
+            return end
+    rest = ends[: len(ends) - quick]
+    if not rest:
+        return None
+
+    tools_tokens = estimate_prompt_tokens([], tools) if tools else 0
+    skip_limit = limit * _FITTING_PREFIX_SKIP_TOLERANCE
+    for end in reversed(rest):
+        # Cheap upper bound: per-row counts add up to roughly the joined payload, so a
+        # boundary well beyond the budget cannot fit. The tolerance keeps the estimate
+        # from hiding a valid split; anything close is verified exactly.
+        if cumulative[end] + tools_tokens > skip_limit:
+            continue
+        if fits(end):
             return end
     return None
 
